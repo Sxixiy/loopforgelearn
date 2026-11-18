@@ -1,0 +1,12 @@
+spring:
+  application:
+    name: loopforgelearn
+
+  datasource:
+    url: jdbc:mysql://localhost:3306/loopforge_java
+    username: ${DB_USER}
+    password: ${DB_PASSWORD}
+
+mybatis:
+  configuration:
+    map-underscore-to-camel-case: true
