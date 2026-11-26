@@ -2,7 +2,7 @@ package com.sxixiy.loopforgelearn.workflow.run.scheduler;
 
 import com.sxixiy.loopforgelearn.workflow.graph.dto.WorkflowGraphResponse;
 import com.sxixiy.loopforgelearn.workflow.graph.model.WorkflowNode;
-import com.sxixiy.loopforgelearn.workflow.run.executor.MockNodeExecutor;
+import com.sxixiy.loopforgelearn.workflow.run.executor.*;
 import com.sxixiy.loopforgelearn.workflow.run.mapper.WorkflowRunMapper;
 
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -19,22 +19,20 @@ public class WorkflowDagScheduler {
 
     private final ExecutorService pool;
     private final WorkflowRunMapper runMapper;
-    private final MockNodeExecutor executor;
+    private final NodeExecutorRegistry registry;
 
     public WorkflowDagScheduler(
-            @Qualifier("workflowNodeExecutorPool")
-            ExecutorService pool,
+            @Qualifier("workflowNodeExecutorPool") ExecutorService pool,
             WorkflowRunMapper runMapper,
-            MockNodeExecutor executor) {
-
+            NodeExecutorRegistry registry) {
         this.pool = pool;
         this.runMapper = runMapper;
-        this.executor = executor;
+        this.registry = registry;
     }
 
     public void execute(Long runId, WorkflowGraphResponse graph) {
 
-        // 1. 建立 nodeId -> Node 映射
+        // Node ID -> Node
         Map<Long, WorkflowNode> nodeMap =
                 graph.nodes().stream().collect(
                         Collectors.toMap(
@@ -43,7 +41,7 @@ public class WorkflowDagScheduler {
                         )
                 );
 
-        // 2. 建立每个节点的前置依赖表
+        // 构建前置依赖表
         Map<Long, List<Long>> dependencies = new HashMap<>();
 
         for (WorkflowNode node : graph.nodes()) {
@@ -55,69 +53,135 @@ public class WorkflowDagScheduler {
                     .add(edge.getSourceNodeId());
         }
 
-        // 3. 每个节点对应一个 CompletableFuture
-        Map<Long, CompletableFuture<Void>> futures =
+        // 每个 Future 都携带节点执行结果
+        Map<Long, CompletableFuture<NodeExecutionResult>> futures =
                 new HashMap<>();
 
-        // 4. 按拓扑顺序构建任务依赖关系
         for (Long nodeId : graph.topologicalOrder()) {
 
-            // 获取当前节点的所有前置任务
-            CompletableFuture<?>[] parents =
-                    dependencies.get(nodeId)
-                            .stream()
-                            .map(futures::get)
-                            .toArray(CompletableFuture[]::new);
+            List<Long> parentIds = dependencies.get(nodeId);
 
-            // 所有前置任务成功完成，才执行当前节点
-            CompletableFuture<Void> future =
-                    CompletableFuture.allOf(parents)
-                            .thenRunAsync(
-                                    () -> executeNode(
-                                            runId,
-                                            nodeMap.get(nodeId)
-                                    ),
-                                    pool
-                            );
+            // 找到所有前置节点对应的 Future
+            List<CompletableFuture<NodeExecutionResult>> parentFutures =
+                    new ArrayList<>();
+
+            for (Long parentId : parentIds) {
+                CompletableFuture<NodeExecutionResult> parent =
+                        futures.get(parentId);
+
+                if (parent == null) {
+                    throw new IllegalStateException(
+                            "Parent future not found: " + parentId
+                    );
+                }
+
+                parentFutures.add(parent);
+            }
+
+            CompletableFuture<?>[] waiting =
+                    parentFutures.toArray(new CompletableFuture[0]);
+
+            // 前置节点全部成功后，收集其输出并执行当前节点
+            CompletableFuture<NodeExecutionResult> future =
+                    CompletableFuture.allOf(waiting)
+                            .thenApplyAsync(ignored -> {
+
+                                Map<String, String> upstreamOutputs =
+                                        new LinkedHashMap<>();
+
+                                for (int i = 0; i < parentIds.size(); i++) {
+                                    Long parentId = parentIds.get(i);
+
+                                    NodeExecutionResult parentResult =
+                                            parentFutures.get(i).join();
+
+                                    String parentKey =
+                                            nodeMap.get(parentId).getNodeKey();
+
+                                    upstreamOutputs.put(
+                                            parentKey,
+                                            parentResult.outputText()
+                                    );
+                                }
+
+                                return executeNode(
+                                        runId,
+                                        nodeMap.get(nodeId),
+                                        upstreamOutputs
+                                );
+                            }, pool);
 
             futures.put(nodeId, future);
         }
 
-        // 5. 等待所有节点执行结束
+        // 等待所有分支完成
         CompletableFuture.allOf(
-                futures.values().toArray(
-                        CompletableFuture[]::new
-                )
+                futures.values().toArray(new CompletableFuture[0])
         ).join();
     }
 
-    private void executeNode(Long runId, WorkflowNode node) {
+    private NodeExecutionResult executeNode(
+            Long runId,
+            WorkflowNode node,
+            Map<String, String> upstreamOutputs) {
 
         Long nodeId = node.getId();
 
-        // PENDING -> RUNNING
-        if (runMapper.tryStartNode(runId, nodeId) != 1) {
+        // 将上游结果整理为文本，保存到数据库
+        String inputText = upstreamOutputs.entrySet().stream()
+                .map(e -> "[" + e.getKey() + "]\n" + e.getValue())
+                .collect(Collectors.joining("\n\n"));
+
+        if (runMapper.tryStartNode(
+                runId, nodeId, inputText) != 1) {
             throw new IllegalStateException(
                     "Cannot start node: " + nodeId
             );
         }
 
         try {
-            // 真正执行节点
-            executor.execute(node);
+            // 根据节点类型找到对应的执行器
+            NodeExecutor executor =
+                    registry.get(node.getNodeType());
 
-            // RUNNING -> SUCCEEDED
-            if (runMapper.succeedNode(runId, nodeId) != 1) {
+            NodeExecutionContext context =
+                    new NodeExecutionContext(
+                            runId,
+                            node,
+                            Map.copyOf(upstreamOutputs)
+                    );
+
+            // 执行任务，获取真实的返回值
+            NodeExecutionResult result =
+                    executor.execute(context);
+
+            if (result == null || result.outputText() == null) {
+                throw new IllegalStateException(
+                        "Executor returned null output"
+                );
+            }
+
+            // 保存执行结果
+            if (runMapper.succeedNode(
+                    runId, nodeId, result.outputText()) != 1) {
                 throw new IllegalStateException(
                         "Cannot complete node: " + nodeId
                 );
             }
 
+            return result;
+
         } catch (RuntimeException e) {
 
-            // RUNNING -> FAILED
-            runMapper.failNode(runId, nodeId);
+            String error = e.getMessage() == null
+                    ? e.getClass().getSimpleName()
+                    : e.getMessage();
 
+            if (error.length() > 1000) {
+                error = error.substring(0, 1000);
+            }
+
+            runMapper.failNode(runId, nodeId, error);
             throw e;
         }
     }

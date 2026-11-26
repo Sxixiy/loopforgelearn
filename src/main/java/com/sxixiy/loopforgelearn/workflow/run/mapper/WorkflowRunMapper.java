@@ -59,43 +59,52 @@ public interface WorkflowRunMapper {
             @Param("runId") Long runId
     );
 
-    // 节点 PENDING -> RUNNING
+    // PENDING -> RUNNING，记录输入
     @Update("""
     UPDATE workflow_node_runs
-    SET status = 'RUNNING', started_at = NOW(6)
+    SET status = 'RUNNING',
+        started_at = NOW(6),
+        input_text = #{inputText}
     WHERE run_id = #{runId}
       AND node_id = #{nodeId}
       AND status = 'PENDING'
     """)
     int tryStartNode(
             @Param("runId") Long runId,
-            @Param("nodeId") Long nodeId
+            @Param("nodeId") Long nodeId,
+            @Param("inputText") String inputText
     );
 
-    // 节点 RUNNING -> SUCCEEDED
+    // RUNNING -> SUCCEEDED，保存输出
     @Update("""
     UPDATE workflow_node_runs
-    SET status = 'SUCCEEDED', finished_at = NOW(6)
+    SET status = 'SUCCEEDED',
+        finished_at = NOW(6),
+        output_text = #{outputText}
     WHERE run_id = #{runId}
       AND node_id = #{nodeId}
       AND status = 'RUNNING'
     """)
     int succeedNode(
             @Param("runId") Long runId,
-            @Param("nodeId") Long nodeId
+            @Param("nodeId") Long nodeId,
+            @Param("outputText") String outputText
     );
 
-    // 节点 RUNNING -> FAILED
+    // RUNNING -> FAILED，保存错误
     @Update("""
     UPDATE workflow_node_runs
-    SET status = 'FAILED', finished_at = NOW(6)
+    SET status = 'FAILED',
+        finished_at = NOW(6),
+        error_message = #{errorMessage}
     WHERE run_id = #{runId}
       AND node_id = #{nodeId}
       AND status = 'RUNNING'
     """)
     int failNode(
             @Param("runId") Long runId,
-            @Param("nodeId") Long nodeId
+            @Param("nodeId") Long nodeId,
+            @Param("errorMessage") String errorMessage
     );
 
     // 工作流 RUNNING -> SUCCEEDED
