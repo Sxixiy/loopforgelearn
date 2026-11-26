@@ -43,4 +43,17 @@ public class WorkflowService {
 
         return workflow;
     }
+
+    public Workflow getByIdForUpdate(Long id) {
+        Workflow workflow = workflowMapper.findByIdForUpdate(id);
+
+        if (workflow == null) {
+            throw new ResponseStatusException(
+                    HttpStatus.NOT_FOUND,
+                    "Workflow not found"
+            );
+        }
+
+        return workflow;
+    }
 }

@@ -21,4 +21,12 @@ public interface WorkflowMapper {
             WHERE id = #{id}
             """)
     Workflow findById(Long id);
+
+    @Select("""
+        SELECT id, name, description, status
+        FROM workflows
+        WHERE id = #{id}
+        FOR UPDATE
+        """)
+    Workflow findByIdForUpdate(Long id);
 }
